@@ -324,13 +324,25 @@ def test_identity_absorbed_turn_has_no_actor(env):
     assert contextvars.copy_context().run(run)[0] is False
 
 
-def test_identity_unbound_in_gateway_or_without_tty(env, monkeypatch):
-    import gateway.session_context as sc
+def test_identity_unbound_in_gateway(env, monkeypatch):
+    import gateway.status as status
+    from unittest.mock import Mock
+    probe = Mock(return_value=os.getpid())
+    monkeypatch.setattr(status, "get_running_pid", probe)
+    monkeypatch.setattr(sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    assert env["core"].caller_identity()[:2] == (False, "gateway")
+    probe.assert_called_once_with(cleanup_stale=False)
+
+
+@pytest.mark.parametrize("gateway_pid", [None, os.getppid()])
+def test_identity_other_gateway_or_without_tty(env, monkeypatch, gateway_pid):
+    import gateway.status as status
+    from unittest.mock import Mock
     core = env["core"]
-    monkeypatch.setattr(sc, "_session_context_engaged", True)
-    assert core.caller_identity()[:2] == (False, "gateway")
-    monkeypatch.setattr(sc, "_session_context_engaged", False)
+    probe = Mock(return_value=gateway_pid)
+    monkeypatch.setattr(status, "get_running_pid", probe)
     assert core.caller_identity()[0] is False  # pytest stdin is not a TTY
+    probe.assert_called_once_with(cleanup_stale=False)
     monkeypatch.setattr(sys, "stdin", type("T", (), {"isatty": lambda self: True})())
     assert core.caller_identity() == (True, "local_cli", "ok")
     monkeypatch.setenv("HERMES_KANBAN_TASK", "1")
@@ -339,6 +351,18 @@ def test_identity_unbound_in_gateway_or_without_tty(env, monkeypatch):
     core.SETTINGS["allow_local_cli"] = False
     assert core.caller_identity()[0] is False
     core.SETTINGS["allow_local_cli"] = True
+
+
+@pytest.mark.parametrize("failure", ["import", "call"])
+def test_identity_gateway_status_unavailable_fails_closed(env, monkeypatch, failure):
+    import gateway.status as status
+    from unittest.mock import Mock
+    if failure == "import":
+        monkeypatch.delattr(status, "get_running_pid")
+    else:
+        monkeypatch.setattr(status, "get_running_pid", Mock(side_effect=RuntimeError("unavailable")))
+    monkeypatch.setattr(sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    assert env["core"].caller_identity()[:2] == (False, "gateway")
 
 
 def test_handler_denies_unauthorized_before_any_adb(env):

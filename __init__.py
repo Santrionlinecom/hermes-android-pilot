@@ -1,6 +1,6 @@
 """android-pilot (Android Pilot): owner-only, armed, one-step UI control of one pinned Android device over USB ADB."""
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 
 def register(ctx):

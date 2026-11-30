@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2 — 2026-11-30
+
+- Compatibility: replace the private session-context latch with the public
+  `gateway.status.get_running_pid(cleanup_stale=False)` API for gateway process detection
+  (catalog rule 9). No stale status-file cleanup; import/call failures still deny the local CLI.
+- All other identity, owner, TTY, arming and device safety checks remain unchanged.
+- Regression coverage for the current gateway PID, another PID, no gateway, and API import/call
+  failures, including explicit checks that stale cleanup is disabled.
+
 ## 0.1.1 — 2026-11-30
 
 First public release.

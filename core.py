@@ -690,12 +690,12 @@ def caller_identity() -> tuple[bool, str, str]:
     except Exception:
         return False, "unknown", "Hermes session context unavailable"
     try:
-        # Private latch, used ONLY as an extra fail-closed signal ("this process is a gateway").
-        # If it ever disappears, the local-CLI path is denied rather than guessed.
-        from gateway.session_context import session_context_engaged
+        # Public process-identity seam; never clean up gateway status files here.
+        from gateway.status import get_running_pid
+        in_gateway = get_running_pid(cleanup_stale=False) == os.getpid()
     except Exception:
-        def session_context_engaged() -> bool:  # type: ignore[no-redef]
-            return True
+        # Unknown process identity must not open the local-CLI path.
+        in_gateway = True
     bound_session_env = get_session_env
     if os.environ.get("HERMES_KANBAN_TASK"):
         return False, "kanban", "background/kanban workers may not drive the phone"
@@ -717,7 +717,7 @@ def caller_identity() -> tuple[bool, str, str]:
         if ctype != "dm" or chat != owner:
             return False, "telegram", "only the owner's private chat (DM) is allowed, not groups/channels"
         return True, "telegram_owner_dm", "ok"
-    if session_context_engaged():
+    if in_gateway:
         return False, "gateway", "gateway context without a bound sender"
     for env in ("HERMES_SESSION_PLATFORM", "HERMES_PLATFORM"):
         val = os.environ.get(env, "").strip().lower()

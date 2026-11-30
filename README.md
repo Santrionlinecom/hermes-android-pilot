@@ -250,9 +250,9 @@ No network calls other than ADB to the pinned device, no telemetry, no credentia
   (network and emulator transports always use `ip:port`, mDNS or `emulator-*`, which are refused).
 - If Windows ADB lists only an mDNS name instead of `IP:PORT`, the device is refused; run
   `hermes android-pilot connect` to attach it as `IP:PORT`.
-- `hermes plugins validate` warns that the plugin imports
-  `gateway.session_context.session_context_engaged`, which is not a public API. It is used only as
-  an extra fail-closed signal; if it disappears, the local-CLI path is denied, not opened.
+- Gateway process detection uses the public `gateway.status.get_running_pid(cleanup_stale=False)`
+  API without cleaning up status files. If the API cannot be imported or called, the local-CLI path
+  is denied, not opened; a gateway without a bound sender is also denied.
 - Platforms: developed and tested on Linux (WSL2 with Windows `adb.exe`). macOS should work with
   Homebrew `adb`; native Windows is untested.
 
