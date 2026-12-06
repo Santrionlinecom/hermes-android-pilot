@@ -36,13 +36,14 @@ no background work.
 | `swipe` / `scroll` | Free swipe, or scroll up/down/left/right |
 | `key` | Only `home`, `back`, `recents` |
 | `text` | Short plain text (1–64 characters: letters, digits, space, `. , -`). Refused if it contains 4+ consecutive digits or words such as password/PIN/OTP/code |
-| `record_start` | Start a screen recording on the device (`seconds` 1–180, 2 Mbit/s, ~45 MB max). Refused while locked or on a sensitive screen. Other actions keep working while it records |
+| `record_start` | Start a screen recording (`seconds` 1–900). Android's `screenrecord` stops at 180 s, so longer recordings are chained 180 s segments joined with `ffmpeg -c copy` (needs `ffmpeg` on the host; a cut of under a second per join). Bit rate adapts to keep the file ≤ ~45 MB (2 Mbit/s up to 180 s, 400 kbit/s at 900 s). The foreground is checked every 3 s. Refused while locked or on a sensitive screen. Other actions keep working while it records |
 | `record_stop` | Stop the recording, copy the mp4 to `$HERMES_HOME/android-pilot/recordings/` (0600), delete it from the device, and return `MEDIA:<path>` for the gateway to send. Also works after the arm window ended |
 | `disarm` | Disarm immediately (the model may always disarm, never arm). A running recording is stopped and discarded |
 
 `capture_after: true` takes one screenshot after a step, within the per-message screenshot budget.
 
-If a gesture lands on a sensitive or locked screen while a recording runs, the recording is stopped
+If a sensitive or locked screen appears while a recording runs (after a gesture, or because someone
+opened such an app by hand, caught by the 3-second foreground check), the whole recording is stopped
 and deleted from the device without being copied: sensitive screens are never kept on disk.
 
 ## Safety model

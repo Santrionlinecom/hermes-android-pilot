@@ -1116,6 +1116,15 @@ def test_max_actions_per_arm_can_be_raised(env):
         core.SETTINGS["max_actions_per_arm"] = 120
 
 
+def _wait_spawn(phone, n=1):
+    import time as _t
+    for _ in range(400):
+        if len(phone.spawned) >= n:
+            return phone.spawned[n - 1]
+        _t.sleep(0.01)
+    raise AssertionError("recorder thread did not spawn screenrecord")
+
+
 def _rec_paths(env):
     d = env["home"] / "android-pilot" / "recordings"
     return sorted(d.glob("*.mp4")) if d.exists() else []
@@ -1127,7 +1136,7 @@ def test_record_start_and_stop_saves_private_mp4(env):
     turn(core)
     r = call(h, {"action": "record_start", "seconds": 60})
     assert r["ok"] and r["code"] == "recording", r
-    sp = phone.spawned[-1]
+    sp = _wait_spawn(phone)
     assert sp[:4] == ["-s", SERIAL, "shell", "screenrecord"]
     assert sp[4:8] == ["--time-limit", "60", "--bit-rate", "2000000"]
     assert core._REMOTE_RE.match(sp[8])
@@ -1147,7 +1156,7 @@ def test_record_start_and_stop_saves_private_mp4(env):
     assert call(h, {"action": "record_stop"})["code"] == "not_recording"
 
 
-@pytest.mark.parametrize("secs", [0, 181, "30", True])
+@pytest.mark.parametrize("secs", [0, 901, "30", True])
 def test_record_seconds_bounds(env, secs):
     core, h = env["core"], env["h"]
     arm(env)
@@ -1173,7 +1182,7 @@ def test_gesture_into_sensitive_app_discards_recording(env):
         arm(env)
         turn(core)
         assert call(h, {"action": "record_start", "seconds": 30})["ok"]
-        remote = phone.spawned[-1][8]
+        remote = _wait_spawn(phone)[8]
         phone.after_gesture_pkg = "com.bca.mobile"
         r = call(h, {"action": "tap", "x": 5, "y": 5})
         assert r["ok"] and r["recording"] == "discarded"
@@ -1188,6 +1197,7 @@ def test_disarm_stops_and_discards_recording(env):
     arm(env)
     turn(core)
     assert call(h, {"action": "record_start", "seconds": 30})["ok"]
+    _wait_spawn(phone)
     r = call(h, {"action": "disarm"})
     assert r["ok"] and r["recording"] == "discarded"
     assert core._REC == {} and len(phone.removed) == 1
@@ -1207,7 +1217,9 @@ def test_record_stop_after_expiry_still_saves(env):
 
 @pytest.mark.parametrize("argv", [
     ["-s", SERIAL, "shell", "screenrecord", "--time-limit", "60", "--bit-rate", "2000000", "/sdcard/x.mp4"],
-    ["-s", SERIAL, "shell", "screenrecord", "--time-limit", "999", "--bit-rate", "2000000",
+    ["-s", SERIAL, "shell", "screenrecord", "--time-limit", "181", "--bit-rate", "2000000",
+     "/sdcard/Download/.hermes-ap-0123456789abcdef.mp4"],
+    ["-s", SERIAL, "shell", "screenrecord", "--time-limit", "60", "--bit-rate", "5000000",
      "/sdcard/Download/.hermes-ap-0123456789abcdef.mp4"],
     ["-s", SERIAL, "exec-out", "cat", "/sdcard/DCIM/a.jpg"],
     ["-s", SERIAL, "shell", "rm", "-f", "/sdcard/Download/*"],
@@ -1215,3 +1227,80 @@ def test_record_stop_after_expiry_still_saves(env):
 ])
 def test_record_argv_allowlist_refuses(env, argv):
     assert env["core"].validate_argv(argv) is False
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 1_800_000_000.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def _sync_handler(env, clock):
+    core = env["core"]
+    return core.Handler(adb_factory=lambda: env["adb"], identity=lambda: (True, "telegram_owner_dm", "ok"),
+                        clock=clock, sleep=clock.sleep, thread_starter=lambda fn: fn())
+
+
+def test_bitrate_keeps_15_minutes_under_telegram_limit(env):
+    core = env["core"]
+    assert core.rec_bitrate(60) == 2_000_000 and core.rec_bitrate(900) == 400_000
+    assert core.rec_bitrate(900) * 900 / 8 <= 45_000_000
+
+
+def test_900_seconds_chains_five_segments_and_joins(env, monkeypatch):
+    core, phone = env["core"], env["phone"]
+    clock = _Clock()
+    monkeypatch.setattr(core.time, "time", clock)
+    h = _sync_handler(env, clock)
+
+    class Done(FakeProc):
+        def poll(self):
+            return 0
+
+    def spawn(argv):
+        phone.spawned.append(list(argv))
+        clock.t += int(argv[5])  # the device segment runs for its full time limit
+        return Done()
+
+    env["adb"].spawner = spawn
+    joined = {}
+    monkeypatch.setattr(core, "concat_mp4", lambda parts: joined.setdefault("n", len(parts)) and b"".join(parts))
+    arm(env)
+    turn(core)
+    r = call(h, {"action": "record_start", "seconds": 900})
+    assert r["ok"] and r["bitrate"] == 400_000
+    assert [a[5] for a in phone.spawned] == ["180"] * 5 and all(a[7] == "400000" for a in phone.spawned)
+    assert len({a[8] for a in phone.spawned}) == 5
+    r = call(h, {"action": "record_stop"})
+    assert r["code"] == "saved" and r["segments"] == 5 and joined["n"] == 5
+    assert sorted(phone.removed) == sorted(a[8] for a in phone.spawned)
+
+
+def test_watchdog_discards_when_owner_opens_sensitive_app(env, monkeypatch):
+    core, phone = env["core"], env["phone"]
+    clock = _Clock()
+    monkeypatch.setattr(core.time, "time", clock)
+    h = _sync_handler(env, clock)
+
+    class Running(FakeProc):
+        def poll(self):
+            if clock.t > 1_800_000_010:
+                phone.pkg = "com.whatsapp"  # owner opens WhatsApp by hand mid-recording
+            return 0 if self.done else None
+
+    env["adb"].spawner = lambda argv: (phone.spawned.append(list(argv)), Running())[1]
+    arm(env)
+    turn(core)
+    assert call(h, {"action": "record_start", "seconds": 120})["ok"]
+    r = call(h, {"action": "record_stop"})
+    assert r["code"] == "discarded" and r["reason"] == "sensitive_screen"
+    assert phone.removed == [phone.spawned[0][8]] and _rec_paths(env) == []
+
+
+def test_concat_mp4_single_part_passthrough(env):
+    assert env["core"].concat_mp4([b"abc"]) == b"abc"

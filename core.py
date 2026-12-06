@@ -50,8 +50,18 @@ MIN_GESTURE_INTERVAL_S = 0.4
 MAX_PNG_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_SIDE = 1280
 HARD_MAX_ACTIONS = 5000
-REC_MAX_SECONDS = 180
-REC_BITRATE = "2000000"  # ~45 MB for 180 s, under Telegram's 50 MB bot upload limit
+REC_MAX_SECONDS = 900          # total; recorded as chained device segments
+REC_SEGMENT_SECONDS = 180      # Android's screenrecord hard limit per run
+REC_TARGET_BYTES = 45_000_000  # stay under Telegram's 50 MB bot upload limit
+REC_MIN_BITRATE, REC_MAX_BITRATE = 300_000, 2_000_000
+REC_WATCH_INTERVAL_S = 3.0     # foreground check while recording
+
+
+def rec_bitrate(seconds: int) -> int:
+    bps = int(REC_TARGET_BYTES * 8 / max(1, seconds)) // 1000 * 1000
+    return max(REC_MIN_BITRATE, min(REC_MAX_BITRATE, bps))
+
+
 MAX_MP4_BYTES = 60 * 1024 * 1024
 _REMOTE_RE = re.compile(r"^/sdcard/Download/\.hermes-ap-[0-9a-f]{16}\.mp4$")
 
@@ -378,8 +388,9 @@ def validate_argv(argv: list[str]) -> bool:
     if len(rest) == 4 and rest[:3] == ["shell", "rm", "-f"] and _REMOTE_RE.match(rest[3]):
         return True
     if (len(rest) == 7 and rest[:3] == ["shell", "screenrecord", "--time-limit"] and _INT_RE.match(rest[3])
-            and 1 <= int(rest[3]) <= REC_MAX_SECONDS and rest[4:6] == ["--bit-rate", REC_BITRATE]
-            and _REMOTE_RE.match(rest[6])):
+            and 1 <= int(rest[3]) <= REC_SEGMENT_SECONDS and rest[4] == "--bit-rate"
+            and re.fullmatch(r"[1-9][0-9]{5,6}", rest[5])
+            and REC_MIN_BITRATE <= int(rest[5]) <= REC_MAX_BITRATE and _REMOTE_RE.match(rest[6])):
         return True
     if rest[:2] != ["shell", "input"]:
         return False
@@ -817,7 +828,7 @@ SCHEMA = {
         "Steps per user message are limited by the owner's settings (default one). "
         "Only works while the owner has armed it (hermes android-pilot arm) and only for the owner. "
         "Actions: status, screenshot, tap, long_press, swipe, scroll, key (home/back/recents), text "
-        "(short plain text, never passwords/PIN/OTP), record_start (screen recording, seconds 1-180) / record_stop "
+        "(short plain text, never passwords/PIN/OTP), record_start (screen recording, seconds 1-900) / record_stop "
         "(returns a private mp4 path; send it to the owner as MEDIA:<path>), disarm. Coordinates are in device pixels "
         "(screenshot reports the device size). Refuses lock screen, settings/permissions, messaging, "
         "payment/bank, gallery/files, password fields. Open apps by tapping their icons."),
@@ -964,13 +975,41 @@ def _shrink(data: bytes) -> tuple[bytes, str, float]:
     return data, "image/png", 1.0
 
 
+def concat_mp4(parts: list[bytes]) -> bytes:
+    """Join mp4 segments with ffmpeg stream copy (no re-encode). One part is returned as is."""
+    if len(parts) == 1:
+        return parts[0]
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        raise AdbError("ffmpeg is needed to join recording segments")
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="ap-rec-") as tmp:
+        t = Path(tmp)
+        lst = []
+        for i, data in enumerate(parts):
+            f = t / f"p{i:03d}.mp4"
+            f.write_bytes(data)
+            lst.append(f"file '{f.name}'")
+        (t / "list.txt").write_text("\n".join(lst) + "\n", encoding="utf-8")
+        out = t / "out.mp4"
+        proc = subprocess.run([ff, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
+                               "-c", "copy", "-movflags", "+faststart", out.name], cwd=tmp, shell=False,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=300, check=False)
+        if proc.returncode != 0 or not out.exists():
+            raise AdbError("ffmpeg could not join recording segments")
+        return out.read_bytes()
+
+
 class Handler:
     """The ``android_pilot`` tool. ``adb_factory`` / ``identity`` are injectable for tests."""
 
     def __init__(self, adb_factory: Callable[[], Optional[Adb]] | None = None,
                  identity: Callable[[], tuple[bool, str, str]] | None = None,
-                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+                 thread_starter: Callable[[Callable[[], None]], Any] | None = None):
         self.adb_factory = adb_factory or self._default_adb
+        self.thread_starter = thread_starter or (
+            lambda fn: threading.Thread(target=fn, name="android-pilot-rec", daemon=True).start())
         self.identity = identity or caller_identity
         self.clock = clock
         self.sleep = sleep
@@ -1094,16 +1133,53 @@ class Handler:
         return self._capture(adb, serial, arm, action, state, result, kind)
 
     # ---------------------------------------------------------------- screen recording
+    # One recording at a time. A daemon thread chains <=180 s screenrecord segments on the device and
+    # checks the foreground every few seconds; a sensitive/locked screen discards the whole recording.
+
     def _rec_start(self, adb: Adb, serial: str, arm: dict, seconds: int, kind: str) -> str:
-        remote = f"/sdcard/Download/.hermes-ap-{secrets.token_hex(8)}.mp4"
-        proc = adb.spawn(["-s", serial, "shell", "screenrecord", "--time-limit", str(seconds),
-                          "--bit-rate", REC_BITRATE, remote])
-        _REC.update({"proc": proc, "serial": serial, "remote": remote, "started": self.clock(),
-                     "seconds": seconds})
+        bitrate = rec_bitrate(seconds)
+        _REC.update({"serial": serial, "seconds": seconds, "bitrate": bitrate, "started": self.clock(),
+                     "segments": [], "proc": None, "discard": "", "stop": threading.Event(),
+                     "done": threading.Event(), "adb": adb})
         self._count(arm)
-        audit("record", ok=True, code="started", who=kind, seconds=seconds)
-        return _res(True, "record_start", "recording", seconds=seconds,
+        audit("record", ok=True, code="started", who=kind, seconds=seconds, bitrate=bitrate)
+        self.thread_starter(self._rec_loop)
+        return _res(True, "record_start", "recording", seconds=seconds, bitrate=bitrate,
                     hint="Keep driving the phone; call record_stop to get the mp4 (it also ends by itself).")
+
+    def _rec_loop(self) -> None:
+        r = _REC
+        adb, serial, stop = r["adb"], r["serial"], r["stop"]
+        try:
+            while not stop.is_set():
+                remaining = r["seconds"] - (self.clock() - r["started"])
+                if remaining < 1:
+                    break
+                seg = int(min(REC_SEGMENT_SECONDS, max(1, round(remaining))))
+                remote = f"/sdcard/Download/.hermes-ap-{secrets.token_hex(8)}.mp4"
+                r["segments"].append(remote)
+                r["proc"] = adb.spawn(["-s", serial, "shell", "screenrecord", "--time-limit", str(seg),
+                                       "--bit-rate", str(r["bitrate"]), remote])
+                last = self.clock()
+                while r["proc"].poll() is None:
+                    if stop.is_set():
+                        break
+                    if self.clock() - last >= REC_WATCH_INTERVAL_S:
+                        last = self.clock()
+                        try:
+                            st = read_screen_state(adb, serial)
+                        except AdbError:
+                            st = {"locked": False, "sensitive": False, "password_field": False}
+                        if st["locked"] or st["sensitive"] or st["password_field"]:
+                            r["discard"] = "sensitive_screen"
+                            stop.set()
+                            break
+                    self.sleep(0.5)
+                self._rec_end_proc(adb)
+        except Exception:
+            r["discard"] = r["discard"] or "recorder_error"
+        finally:
+            r["done"].set()
 
     def _rec_end_proc(self, adb: Optional[Adb]) -> None:
         proc, serial = _REC.get("proc"), _REC.get("serial")
@@ -1116,35 +1192,52 @@ class Handler:
                 proc.wait(timeout=8)
             except Exception:
                 proc.kill()
-        self.sleep(1.0)  # let the device finish writing the mp4 trailer
+            self.sleep(1.0)  # let the device finish writing the mp4 trailer
 
-    def _rec_remove(self, adb: Optional[Adb]) -> None:
-        if adb is not None:
+    def _rec_join(self) -> None:
+        _REC["stop"].set()
+        _REC["done"].wait(timeout=REC_SEGMENT_SECONDS + 30)
+
+    def _rec_remove_all(self, adb: Optional[Adb]) -> None:
+        if adb is None:
+            return
+        for remote in list(_REC.get("segments") or []):
             try:
-                adb.call(["-s", _REC["serial"], "shell", "rm", "-f", _REC["remote"]])
+                adb.call(["-s", _REC["serial"], "shell", "rm", "-f", remote])
             except AdbError:
                 pass
 
     def _rec_discard(self, adb: Optional[Adb], reason: str) -> None:
         try:
-            self._rec_end_proc(adb)
-            self._rec_remove(adb)
+            _REC["discard"] = _REC.get("discard") or reason
+            self._rec_join()
+            self._rec_remove_all(adb or _REC.get("adb"))
         finally:
             _REC.clear()
             audit("record", ok=False, code="discarded", reason=reason)
 
     def _rec_stop(self, adb: Optional[Adb], kind: str) -> str:
-        if adb is None:
-            _REC.clear()
-            return _res(False, "record_stop", "adb_missing", error=ADB_NOT_FOUND)
+        adb = adb or _REC.get("adb")
         try:
-            self._rec_end_proc(adb)
-            data = adb.call(["-s", _REC["serial"], "exec-out", "cat", _REC["remote"]], timeout=180.0)
-            self._rec_remove(adb)
+            self._rec_join()
+            if _REC.get("discard"):
+                reason = _REC["discard"]
+                self._rec_remove_all(adb)
+                audit("record", ok=False, code="discarded", reason=reason, who=kind)
+                return _res(False, "record_stop", "discarded", reason=reason,
+                            error="the recording showed a sensitive or locked screen and was deleted")
+            if adb is None:
+                return _res(False, "record_stop", "adb_missing", error=ADB_NOT_FOUND)
+            parts = []
+            for remote in _REC["segments"]:
+                data = adb.call(["-s", _REC["serial"], "exec-out", "cat", remote], timeout=180.0)
+                if len(data) >= 32 and data[4:8] == b"ftyp":
+                    parts.append(data)
+            self._rec_remove_all(adb)
             seconds = int(min(self.clock() - _REC["started"], _REC["seconds"]))
         finally:
             _REC.clear()
-        if len(data) < 32 or data[4:8] != b"ftyp" or len(data) > MAX_MP4_BYTES:
+        if not parts:
             audit("record", ok=False, code="bad_file", who=kind)
             return _res(False, "record_stop", "bad_file", error="the device did not return a usable mp4")
         d = state_dir() / "recordings"
@@ -1153,12 +1246,15 @@ class Handler:
         path = d / time.strftime("rec-%Y%m%d-%H%M%S.mp4", time.localtime(self.clock()))
         if path.exists():
             path = path.with_name(path.stem + f"-{secrets.token_hex(2)}.mp4")
+        data = concat_mp4(parts)
+        if len(data) > MAX_MP4_BYTES:
+            return _res(False, "record_stop", "bad_file", error="recording too large")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        audit("record", ok=True, code="saved", who=kind, bytes=len(data))
+        audit("record", ok=True, code="saved", who=kind, bytes=len(data), segments=len(parts))
         return _res(True, "record_stop", "saved", path=str(path), bytes=len(data), seconds=seconds,
-                    media=f"MEDIA:{path}")
+                    segments=len(parts), media=f"MEDIA:{path}")
 
     def _count(self, arm: dict) -> None:
         fresh = load_arm(self.clock())

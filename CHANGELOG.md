@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1 — 2026-12-06
+
+- Recordings up to 900 s: chained 180 s `screenrecord` segments (Android's per-run limit) joined
+  with `ffmpeg -c copy`; adaptive bit rate (2 Mbit/s down to 400 kbit/s) keeps the file under
+  ~45 MB for Telegram.
+- A recorder thread checks the foreground every 3 s; a sensitive/locked screen opened by anyone
+  discards the whole recording (deleted from the device, never copied).
+- Allowlist: `screenrecord --time-limit 1..180 --bit-rate 300000..2000000` on the random path only.
+- 5 new tests (177 total); real ffmpeg join verified on two generated segments.
+
 ## 0.2.0 — 2026-12-06
 
 - New `record_start` (`seconds` 1–180) / `record_stop` actions: device `screenrecord` at 2 Mbit/s runs
