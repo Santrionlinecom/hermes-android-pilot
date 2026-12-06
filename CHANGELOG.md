@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 — 2026-12-06
+
+- New `record_start` (`seconds` 1–180) / `record_stop` actions: device `screenrecord` at 2 Mbit/s runs
+  in the background while other actions continue; `record_stop` copies the mp4 to
+  `$HERMES_HOME/android-pilot/recordings/` (0600), deletes it from the device and returns
+  `MEDIA:<path>`. Remote file names are random and allowlisted (`/sdcard/Download/.hermes-ap-<16 hex>.mp4`);
+  only `screenrecord`, `pkill -INT -x screenrecord`, `exec-out cat` and `rm -f` of that exact path are
+  added to the argv allowlist.
+- A recording is stopped and discarded (deleted, never copied) when a gesture lands on a sensitive or
+  locked screen, and on `disarm`. The tool stays visible after the arm window ends while a recording
+  is pending, so `record_stop` can still collect it.
+- New owner opt-in setting `unlimited_per_turn` (default `false`) drops the per-message
+  gesture/screenshot budget; every other gate is unchanged. `max_actions_per_arm` upper bound raised
+  from 1000 to 5000.
+- 17 new tests (172 total).
+
 ## 0.1.2 — 2026-11-30
 
 - Compatibility: replace the private session-context latch with the public

@@ -1,5 +1,5 @@
 name: android-pilot
-version: "0.1.2"
+version: "0.2.0"
 manifest_version: 2
 api_version: 1
 description: >-
@@ -34,7 +34,7 @@ config_schema:
   max_actions_per_arm:
     type: int
     default: 120
-    description: Gestures + captures allowed in one arm window.
+    description: Gestures + captures + recordings allowed in one arm window (1-5000).
   gestures_per_turn:
     type: int
     default: 1
@@ -42,7 +42,13 @@ config_schema:
   captures_per_turn:
     type: int
     default: 2
-    description: Screenshots allowed per user message.
+    description: Screenshots / record_start allowed per user message.
+  unlimited_per_turn:
+    type: bool
+    default: false
+    description: >-
+      Owner opt-in. Drop the per-message gesture/screenshot budget so one request runs end to end.
+      Arming, owner DM, TTL, max_actions_per_arm and sensitive-screen rules still apply.
   adb_path:
     type: str
     default: ""

@@ -58,6 +58,23 @@ def _png(w=720, h=1600):
     return buf.getvalue()
 
 
+class FakeProc:
+    def __init__(self):
+        self.done = False
+        self.killed = False
+
+    def poll(self):
+        return 0 if self.done else None
+
+    def wait(self, timeout=None):
+        self.done = True
+        return 0
+
+    def kill(self):
+        self.killed = True
+        self.done = True
+
+
 class FakePhone:
     """Simulates `adb` responses for one host; records every argv it is asked to run."""
 
@@ -120,7 +137,24 @@ class FakePhone:
             if self.after_gesture_pkg:
                 self.pkg = self.after_gesture_pkg
             return 0, b"", b""
+        if rest == ["shell", "pkill", "-INT", "-x", "screenrecord"]:
+            return 0, b"", b""
+        if rest[:2] == ["exec-out", "cat"]:
+            return 0, self.mp4, b""
+        if rest[:3] == ["shell", "rm", "-f"]:
+            self.removed.append(rest[3])
+            return 0, b"", b""
         return 1, b"", b"unexpected"
+
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+    removed: list = []
+
+    def spawn(self, argv):
+        self.calls.append(list(argv))
+        self.spawned.append(list(argv))
+        return FakeProc()
+
+    spawned: list = []
 
     def inputs(self):
         return [c[2:] for c in self.calls if c[2:4] == ["shell", "input"]]
@@ -138,7 +172,9 @@ def env(tmp_path, monkeypatch):
     PKG.register(ctx)
     core = sys.modules[PKG.__name__ + ".core"]
     phone = FakePhone()
-    adb = core.Adb("/fake/platform-tools/adb", runner=phone)
+    phone.removed, phone.spawned = [], []
+    adb = core.Adb("/fake/platform-tools/adb", runner=phone, spawner=phone.spawn)
+    core._REC.clear()
     handler = core.Handler(adb_factory=lambda: adb, identity=lambda: (True, "telegram_owner_dm", "ok"),
                            sleep=lambda s: None)
     core._TURNS.clear()
@@ -1043,3 +1079,139 @@ def test_operator_commands_refuse_agent_terminal_children(env, monkeypatch, var)
     for res in (core.op_arm(5, env["adb"]), core.op_trust(SERIAL, env["adb"]), core.op_connect(env["adb"])):
         assert res["ok"] is False and var in res["error"]
     assert not core.is_armed()
+
+
+# ------------------------------------------------------------------ 0.2.0: unlimited steps + screen recording
+
+
+def test_unlimited_per_turn_allows_many_gestures_but_still_needs_a_turn(env):
+    core, h, phone = env["core"], env["h"], env["phone"]
+    core.SETTINGS["unlimited_per_turn"] = True
+    try:
+        arm(env)
+        turn(core)
+        for i in range(12):
+            r = call(h, {"action": "tap", "x": 10 + i, "y": 20})
+            assert r["ok"], r
+        for _ in range(5):
+            assert "image_url" in json.dumps(h({"action": "screenshot"}, session_id="s1"))
+        assert len(phone.inputs()) == 12
+        assert call(h, {"action": "tap", "x": 1, "y": 1}, sid="never-opened")["code"] == "step_limit"
+    finally:
+        core.SETTINGS["unlimited_per_turn"] = False
+
+
+def test_default_budget_unchanged(env):
+    core = env["core"]
+    assert core.DEFAULTS["unlimited_per_turn"] is False and core.DEFAULTS["gestures_per_turn"] == 1
+
+
+def test_max_actions_per_arm_can_be_raised(env):
+    core = env["core"]
+    core.SETTINGS["max_actions_per_arm"] = 5000
+    try:
+        arm(env)
+        assert core.load_arm(core.time.time())["max_actions"] == 5000
+    finally:
+        core.SETTINGS["max_actions_per_arm"] = 120
+
+
+def _rec_paths(env):
+    d = env["home"] / "android-pilot" / "recordings"
+    return sorted(d.glob("*.mp4")) if d.exists() else []
+
+
+def test_record_start_and_stop_saves_private_mp4(env):
+    core, h, phone = env["core"], env["h"], env["phone"]
+    arm(env)
+    turn(core)
+    r = call(h, {"action": "record_start", "seconds": 60})
+    assert r["ok"] and r["code"] == "recording", r
+    sp = phone.spawned[-1]
+    assert sp[:4] == ["-s", SERIAL, "shell", "screenrecord"]
+    assert sp[4:8] == ["--time-limit", "60", "--bit-rate", "2000000"]
+    assert core._REMOTE_RE.match(sp[8])
+    # gestures keep working while recording (recording is not a held lock)
+    assert call(h, {"action": "record_start", "seconds": 10})["code"] == "already_recording"
+    turn(core, turn_id="t2")
+    assert call(h, {"action": "tap", "x": 5, "y": 5})["ok"]
+    turn(core, turn_id="t3")
+    r = call(h, {"action": "record_stop"})
+    assert r["ok"] and r["code"] == "saved", r
+    p = Path(r["path"])
+    assert p.read_bytes() == phone.mp4 and p.parent.name == "recordings"
+    assert oct(p.stat().st_mode & 0o777) == "0o600"
+    assert r["media"] == f"MEDIA:{p}"
+    assert phone.removed == [sp[8]]
+    assert ["-s", SERIAL, "shell", "pkill", "-INT", "-x", "screenrecord"] in phone.calls
+    assert call(h, {"action": "record_stop"})["code"] == "not_recording"
+
+
+@pytest.mark.parametrize("secs", [0, 181, "30", True])
+def test_record_seconds_bounds(env, secs):
+    core, h = env["core"], env["h"]
+    arm(env)
+    turn(core)
+    assert call(h, {"action": "record_start", "seconds": secs})["code"] == "invalid_args"
+    assert env["phone"].spawned == []
+
+
+def test_record_refused_unarmed_and_on_sensitive_screen(env):
+    core, h, phone = env["core"], env["h"], env["phone"]
+    turn(core)
+    assert call(h, {"action": "record_start", "seconds": 10})["code"] == "not_armed"
+    arm(env)
+    phone.pkg = "com.whatsapp"
+    assert call(h, {"action": "record_start", "seconds": 10})["code"] == "sensitive_screen"
+    assert phone.spawned == []
+
+
+def test_gesture_into_sensitive_app_discards_recording(env):
+    core, h, phone = env["core"], env["h"], env["phone"]
+    core.SETTINGS["unlimited_per_turn"] = True
+    try:
+        arm(env)
+        turn(core)
+        assert call(h, {"action": "record_start", "seconds": 30})["ok"]
+        remote = phone.spawned[-1][8]
+        phone.after_gesture_pkg = "com.bca.mobile"
+        r = call(h, {"action": "tap", "x": 5, "y": 5})
+        assert r["ok"] and r["recording"] == "discarded"
+        assert phone.removed == [remote] and _rec_paths(env) == []
+        assert core._REC == {}
+    finally:
+        core.SETTINGS["unlimited_per_turn"] = False
+
+
+def test_disarm_stops_and_discards_recording(env):
+    core, h, phone = env["core"], env["h"], env["phone"]
+    arm(env)
+    turn(core)
+    assert call(h, {"action": "record_start", "seconds": 30})["ok"]
+    r = call(h, {"action": "disarm"})
+    assert r["ok"] and r["recording"] == "discarded"
+    assert core._REC == {} and len(phone.removed) == 1
+
+
+def test_record_stop_after_expiry_still_saves(env):
+    core, h = env["core"], env["h"]
+    arm(env)
+    turn(core)
+    assert call(h, {"action": "record_start", "seconds": 30})["ok"]
+    core.arm_path().unlink()  # arm window ended
+    assert env["ctx"].tools["android_pilot"]["check_fn"]() is True  # still visible to collect the file
+    r = call(h, {"action": "record_stop"})
+    assert r["code"] == "saved" and Path(r["path"]).exists()
+    assert env["ctx"].tools["android_pilot"]["check_fn"]() is False
+
+
+@pytest.mark.parametrize("argv", [
+    ["-s", SERIAL, "shell", "screenrecord", "--time-limit", "60", "--bit-rate", "2000000", "/sdcard/x.mp4"],
+    ["-s", SERIAL, "shell", "screenrecord", "--time-limit", "999", "--bit-rate", "2000000",
+     "/sdcard/Download/.hermes-ap-0123456789abcdef.mp4"],
+    ["-s", SERIAL, "exec-out", "cat", "/sdcard/DCIM/a.jpg"],
+    ["-s", SERIAL, "shell", "rm", "-f", "/sdcard/Download/*"],
+    ["-s", SERIAL, "shell", "pkill", "-9", "system_server"],
+])
+def test_record_argv_allowlist_refuses(env, argv):
+    assert env["core"].validate_argv(argv) is False

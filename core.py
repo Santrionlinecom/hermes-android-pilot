@@ -35,6 +35,7 @@ DEFAULTS: dict[str, Any] = {
     "max_actions_per_arm": 120,
     "gestures_per_turn": 1,
     "captures_per_turn": 2,
+    "unlimited_per_turn": False,
     "adb_path": "",
     "extra_denied_packages": "",
     "allowed_packages": "",
@@ -48,6 +49,11 @@ HARD_MAX_TTL_MIN = 60
 MIN_GESTURE_INTERVAL_S = 0.4
 MAX_PNG_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_SIDE = 1280
+HARD_MAX_ACTIONS = 5000
+REC_MAX_SECONDS = 180
+REC_BITRATE = "2000000"  # ~45 MB for 180 s, under Telegram's 50 MB bot upload limit
+MAX_MP4_BYTES = 60 * 1024 * 1024
+_REMOTE_RE = re.compile(r"^/sdcard/Download/\.hermes-ap-[0-9a-f]{16}\.mp4$")
 
 # ---------------------------------------------------------------- settings / paths
 
@@ -234,6 +240,11 @@ def is_armed() -> bool:
         return False
 
 
+def tool_visible() -> bool:
+    """Visible while armed, and also while a recording runs so record_stop can still collect it."""
+    return is_armed() or bool(_REC)
+
+
 # ---------------------------------------------------------------- ADB discovery + allowlisted argv
 
 
@@ -360,6 +371,16 @@ def validate_argv(argv: list[str]) -> bool:
         return True
     if len(rest) == 3 and rest[:2] == ["shell", "dumpsys"] and rest[2] in DUMPSYS_ALLOWED:
         return True
+    if rest == ["shell", "pkill", "-INT", "-x", "screenrecord"]:
+        return True
+    if len(rest) == 3 and rest[:2] == ["exec-out", "cat"] and _REMOTE_RE.match(rest[2]):
+        return True
+    if len(rest) == 4 and rest[:3] == ["shell", "rm", "-f"] and _REMOTE_RE.match(rest[3]):
+        return True
+    if (len(rest) == 7 and rest[:3] == ["shell", "screenrecord", "--time-limit"] and _INT_RE.match(rest[3])
+            and 1 <= int(rest[3]) <= REC_MAX_SECONDS and rest[4:6] == ["--bit-rate", REC_BITRATE]
+            and _REMOTE_RE.match(rest[6])):
+        return True
     if rest[:2] != ["shell", "input"]:
         return False
     cmd = rest[2:]
@@ -382,9 +403,24 @@ class AdbError(Exception):
 class Adb:
     """Runs allowlisted adb argv. ``runner`` is injectable for tests (same signature as below)."""
 
-    def __init__(self, path: str, runner: Callable[..., tuple[int, bytes, bytes]] | None = None):
+    def __init__(self, path: str, runner: Callable[..., tuple[int, bytes, bytes]] | None = None,
+                 spawner: Callable[[list[str]], Any] | None = None):
         self.path = path
         self.runner = runner or self._run
+        self.spawner = spawner or self._spawn
+
+    def _spawn(self, argv: list[str]) -> Any:
+        return subprocess.Popen([self.path, *argv], shell=False, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def spawn(self, argv: list[str]) -> Any:
+        """Start one allowlisted long-running adb command (only screenrecord) without waiting."""
+        if not validate_argv(argv) or argv[2:4] != ["shell", "screenrecord"]:
+            raise AdbError(f"argv refused by allowlist: {argv[:4]}")
+        try:
+            return self.spawner(argv)
+        except OSError as exc:
+            raise AdbError(f"adb could not start: {exc}") from exc
 
     def _run(self, argv: list[str], timeout: float) -> tuple[int, bytes, bytes]:
         proc = subprocess.run([self.path, *argv], shell=False, stdin=subprocess.DEVNULL,
@@ -740,6 +776,7 @@ def caller_identity() -> tuple[bool, str, str]:
 _TURNS: dict[str, dict] = {}
 _TURNS_LOCK = threading.Lock()
 _LAST_GESTURE = {"t": 0.0}
+_REC: dict[str, Any] = {}  # the one running screen recording: proc, serial, remote, started, seconds
 
 
 def on_pre_llm_call(**kw: Any) -> None:
@@ -759,12 +796,13 @@ def on_pre_llm_call(**kw: Any) -> None:
 
 
 def _take_budget(sid: str, kind: str) -> tuple[bool, str]:
+    unlimited = _bool_setting("unlimited_per_turn")
     limit = _int_setting("gestures_per_turn", 1, 3) if kind == "gestures" else _int_setting("captures_per_turn", 0, 3)
     with _TURNS_LOCK:
         turn = _TURNS.get(sid)
         if turn is None:
             return False, "no user message opened this turn (subagent/background calls are refused)"
-        if turn[kind] >= limit:
+        if not unlimited and turn[kind] >= limit:
             return False, f"per-message limit reached ({limit} {kind}); ask the owner for the next step"
         turn[kind] += 1
     return True, "ok"
@@ -776,10 +814,11 @@ SCHEMA = {
     "name": "android_pilot",
     "description": (
         "Drive the visible screen of the owner's pinned Android device (USB, or opted-in private Wi-Fi/Tailscale ADB), "
-        "ONE step per user request. "
+        "Steps per user message are limited by the owner's settings (default one). "
         "Only works while the owner has armed it (hermes android-pilot arm) and only for the owner. "
         "Actions: status, screenshot, tap, long_press, swipe, scroll, key (home/back/recents), text "
-        "(short plain text, never passwords/PIN/OTP), disarm. Coordinates are in device pixels "
+        "(short plain text, never passwords/PIN/OTP), record_start (screen recording, seconds 1-180) / record_stop "
+        "(returns a private mp4 path; send it to the owner as MEDIA:<path>), disarm. Coordinates are in device pixels "
         "(screenshot reports the device size). Refuses lock screen, settings/permissions, messaging, "
         "payment/bank, gallery/files, password fields. Open apps by tapping their icons."),
     "parameters": {
@@ -787,7 +826,9 @@ SCHEMA = {
         "additionalProperties": False,
         "properties": {
             "action": {"type": "string", "enum": ["status", "screenshot", "tap", "long_press", "swipe",
-                                                  "scroll", "key", "text", "disarm"]},
+                                                  "scroll", "key", "text", "record_start", "record_stop",
+                                                  "disarm"]},
+            "seconds": {"type": "integer", "minimum": 1, "maximum": REC_MAX_SECONDS},
             "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
             "x2": {"type": "integer", "minimum": 0}, "y2": {"type": "integer", "minimum": 0},
             "duration_ms": {"type": "integer", "minimum": 100, "maximum": 3000},
@@ -808,9 +849,11 @@ ACTION_FIELDS = {
     "scroll": {"direction", "capture_after"},
     "key": {"key", "capture_after"},
     "text": {"text", "capture_after"},
+    "record_start": {"seconds"}, "record_stop": set(),
 }
 REQUIRED_FIELDS = {"tap": {"x", "y"}, "long_press": {"x", "y"}, "swipe": {"x", "y", "x2", "y2"},
-                   "scroll": {"direction"}, "key": {"key"}, "text": {"text"}}
+                   "scroll": {"direction"}, "key": {"key"}, "text": {"text"},
+                   "record_start": {"seconds"}}
 GESTURES = {"tap", "long_press", "swipe", "scroll", "key", "text"}
 
 
@@ -851,6 +894,11 @@ def validate_args(args: Any) -> tuple[bool, str, dict]:
         if args.get("direction") not in {"up", "down", "left", "right"}:
             return False, "direction must be up/down/left/right", {}
         clean["direction"] = args["direction"]
+    if action == "record_start":
+        v = args.get("seconds")
+        if isinstance(v, bool) or not isinstance(v, int) or not (1 <= v <= REC_MAX_SECONDS):
+            return False, f"seconds must be an integer 1..{REC_MAX_SECONDS}", {}
+        clean["seconds"] = v
     if action == "text":
         ok, why = validate_text(args.get("text"))
         if not ok:
@@ -958,7 +1006,20 @@ class Handler:
             return _res(False, action, "denied_context", error="plugin session forks may not drive the phone")
         if action == "disarm":
             existed = disarm(reason=f"tool:{kind}")
-            return _res(True, action, "disarmed", was_armed=existed)
+            extra = {}
+            if _REC:
+                self._rec_discard(self.adb_factory(), "disarm")
+                extra["recording"] = "discarded"
+            return _res(True, action, "disarmed", was_armed=existed, **extra)
+        if action == "record_stop":
+            sid = str(kw.get("session_id") or "")
+            with _TURNS_LOCK:
+                opened = sid in _TURNS
+            if not opened:
+                return _res(False, action, "step_limit", error="no user message opened this turn")
+            if not _REC:
+                return _res(False, action, "not_recording", error="no screen recording is running")
+            return self._rec_stop(self.adb_factory(), kind)
         arm = load_arm(self.clock())
         if action == "status":
             if not arm:
@@ -971,6 +1032,8 @@ class Handler:
         if not arm:
             return _res(False, action, "not_armed", error="phone control is not armed")
         sid = str(kw.get("session_id") or "")
+        if action == "record_start" and _REC:
+            return _res(False, action, "already_recording", error="a screen recording is already running")
         kind_budget = "gestures" if action in GESTURES else "captures"
         ok, why = _take_budget(sid, kind_budget)
         if not ok:
@@ -1010,6 +1073,9 @@ class Handler:
             if after["sensitive"] or after["password_field"] or after["locked"]:
                 result["warning"] = ("the screen is now sensitive/locked; further steps are blocked "
                                      "except home/back")
+                if _REC:
+                    self._rec_discard(adb, "sensitive_screen")
+                    result["recording"] = "discarded"
             audit("action", action=action, ok=True, code="done", who=kind,
                   transport="usb" if is_usb_serial(serial) else "wireless",
                   text_len=len(a.get("text", "")) if action == "text" else None)
@@ -1023,7 +1089,76 @@ class Handler:
             if not arm:
                 return _res(True, action, "done", capture="skipped", capture_reason="arm expired", **result)
             state = after
+        if action == "record_start":
+            return self._rec_start(adb, serial, arm, a["seconds"], kind)
         return self._capture(adb, serial, arm, action, state, result, kind)
+
+    # ---------------------------------------------------------------- screen recording
+    def _rec_start(self, adb: Adb, serial: str, arm: dict, seconds: int, kind: str) -> str:
+        remote = f"/sdcard/Download/.hermes-ap-{secrets.token_hex(8)}.mp4"
+        proc = adb.spawn(["-s", serial, "shell", "screenrecord", "--time-limit", str(seconds),
+                          "--bit-rate", REC_BITRATE, remote])
+        _REC.update({"proc": proc, "serial": serial, "remote": remote, "started": self.clock(),
+                     "seconds": seconds})
+        self._count(arm)
+        audit("record", ok=True, code="started", who=kind, seconds=seconds)
+        return _res(True, "record_start", "recording", seconds=seconds,
+                    hint="Keep driving the phone; call record_stop to get the mp4 (it also ends by itself).")
+
+    def _rec_end_proc(self, adb: Optional[Adb]) -> None:
+        proc, serial = _REC.get("proc"), _REC.get("serial")
+        if proc is not None and proc.poll() is None and adb is not None:
+            try:
+                adb.call(["-s", serial, "shell", "pkill", "-INT", "-x", "screenrecord"])
+            except AdbError:
+                pass
+            try:
+                proc.wait(timeout=8)
+            except Exception:
+                proc.kill()
+        self.sleep(1.0)  # let the device finish writing the mp4 trailer
+
+    def _rec_remove(self, adb: Optional[Adb]) -> None:
+        if adb is not None:
+            try:
+                adb.call(["-s", _REC["serial"], "shell", "rm", "-f", _REC["remote"]])
+            except AdbError:
+                pass
+
+    def _rec_discard(self, adb: Optional[Adb], reason: str) -> None:
+        try:
+            self._rec_end_proc(adb)
+            self._rec_remove(adb)
+        finally:
+            _REC.clear()
+            audit("record", ok=False, code="discarded", reason=reason)
+
+    def _rec_stop(self, adb: Optional[Adb], kind: str) -> str:
+        if adb is None:
+            _REC.clear()
+            return _res(False, "record_stop", "adb_missing", error=ADB_NOT_FOUND)
+        try:
+            self._rec_end_proc(adb)
+            data = adb.call(["-s", _REC["serial"], "exec-out", "cat", _REC["remote"]], timeout=180.0)
+            self._rec_remove(adb)
+            seconds = int(min(self.clock() - _REC["started"], _REC["seconds"]))
+        finally:
+            _REC.clear()
+        if len(data) < 32 or data[4:8] != b"ftyp" or len(data) > MAX_MP4_BYTES:
+            audit("record", ok=False, code="bad_file", who=kind)
+            return _res(False, "record_stop", "bad_file", error="the device did not return a usable mp4")
+        d = state_dir() / "recordings"
+        d.mkdir(exist_ok=True)
+        os.chmod(d, 0o700)
+        path = d / time.strftime("rec-%Y%m%d-%H%M%S.mp4", time.localtime(self.clock()))
+        if path.exists():
+            path = path.with_name(path.stem + f"-{secrets.token_hex(2)}.mp4")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        audit("record", ok=True, code="saved", who=kind, bytes=len(data))
+        return _res(True, "record_stop", "saved", path=str(path), bytes=len(data), seconds=seconds,
+                    media=f"MEDIA:{path}")
 
     def _count(self, arm: dict) -> None:
         fresh = load_arm(self.clock())
@@ -1219,7 +1354,7 @@ def op_arm(minutes: int, adb: Adb, input_fn=input, check_tty: bool = True, now: 
     now = time.time() if now is None else now
     rec = {"serial": trusted["serial"], "model": fp["ro.product.model"], "width": w, "height": h,
            "armed_at": int(now), "expires_at": int(now) + minutes * 60, "actions_used": 0,
-           "max_actions": _int_setting("max_actions_per_arm", 1, 1000), "nonce": secrets.token_hex(8)}
+           "max_actions": _int_setting("max_actions_per_arm", 1, HARD_MAX_ACTIONS), "nonce": secrets.token_hex(8)}
     save_arm(rec)
     transport = "usb" if is_usb_serial(serial) else "wireless"
     audit("arm", ok=True, minutes=minutes, transport=transport)

@@ -36,9 +36,14 @@ no background work.
 | `swipe` / `scroll` | Free swipe, or scroll up/down/left/right |
 | `key` | Only `home`, `back`, `recents` |
 | `text` | Short plain text (1–64 characters: letters, digits, space, `. , -`). Refused if it contains 4+ consecutive digits or words such as password/PIN/OTP/code |
-| `disarm` | Disarm immediately (the model may always disarm, never arm) |
+| `record_start` | Start a screen recording on the device (`seconds` 1–180, 2 Mbit/s, ~45 MB max). Refused while locked or on a sensitive screen. Other actions keep working while it records |
+| `record_stop` | Stop the recording, copy the mp4 to `$HERMES_HOME/android-pilot/recordings/` (0600), delete it from the device, and return `MEDIA:<path>` for the gateway to send. Also works after the arm window ended |
+| `disarm` | Disarm immediately (the model may always disarm, never arm). A running recording is stopped and discarded |
 
 `capture_after: true` takes one screenshot after a step, within the per-message screenshot budget.
+
+If a gesture lands on a sensitive or locked screen while a recording runs, the recording is stopped
+and deleted from the device without being copied: sensitive screens are never kept on disk.
 
 ## Safety model
 
@@ -216,9 +221,10 @@ Settings live under `plugins.entries.android-pilot.settings` in `config.yaml`.
 | `owner_telegram_id` | `""` | Numeric Telegram user id allowed to drive the armed device from its private DM. Empty = Telegram disabled |
 | `allow_local_cli` | `true` | Allow the interactive local `hermes` chat (TTY, not a gateway) |
 | `max_ttl_minutes` | `30` | Upper bound for `arm --minutes` (hard cap 60) |
-| `max_actions_per_arm` | `120` | Gestures + screenshots per arm window (1–1000) |
+| `max_actions_per_arm` | `120` | Gestures + screenshots + recordings per arm window (1–5000) |
 | `gestures_per_turn` | `1` | Gestures per user message (1–3) |
-| `captures_per_turn` | `2` | Screenshots per user message (0–3) |
+| `captures_per_turn` | `2` | Screenshots / `record_start` per user message (0–3) |
+| `unlimited_per_turn` | `false` | Owner opt-in: drop the per-message gesture/screenshot budget so one request can be carried out end to end. Arming, owner DM, TTL, `max_actions_per_arm`, sensitive-screen and text rules all still apply; a user message must still open the turn (subagents/background get nothing) |
 | `adb_path` | `""` | Absolute path to a trusted `adb`/`adb.exe`. Empty = `adb` on `PATH`, then the Windows SDK path under `/mnt/c` |
 | `extra_denied_packages` | `""` | Comma-separated extra package names (or substrings) treated as sensitive |
 | `allowed_packages` | `""` | Optional strict allowlist; when set, only these packages and the launcher are usable |
@@ -233,6 +239,7 @@ Settings live under `plugins.entries.android-pilot.settings` in `config.yaml`.
 - `trusted.json`: the pinned device (USB serial, fingerprint, wireless opt-in), HMAC-signed.
 - `arm.json`: arm expiry and action count, HMAC-signed; deleted on expiry, disarm, revoke or device
   mismatch.
+- `recordings/`: mp4 files from `record_stop` (directory 0700, files 0600). Delete them when done.
 - `audit.jsonl`: action type and outcome. Typed text and images are never logged, only text length.
 - `.hmac_key`: the signing key.
 

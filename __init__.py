@@ -1,6 +1,6 @@
 """android-pilot (Android Pilot): owner-only, armed, one-step UI control of one pinned Android device over USB ADB."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 
 def register(ctx):
@@ -15,7 +15,7 @@ def register(ctx):
         toolset="android_pilot",
         schema=core.SCHEMA,
         handler=handler,
-        check_fn=core.is_armed,  # tool is invisible to the model while unarmed
+        check_fn=core.tool_visible,  # invisible while unarmed (unless a recording must be collected)
         description=core.SCHEMA["description"],
         emoji="📱",
     )
