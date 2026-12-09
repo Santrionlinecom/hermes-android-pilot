@@ -17,6 +17,7 @@ no background work.
 
 - [What it can do](#what-it-can-do)
 - [Safety model](#safety-model) and [threat model](#threat-model)
+- [Case study: the author's own Hermes](#case-study-the-authors-own-hermes)
 - [Requirements](#requirements)
 - [Install](#install) and [first use](#first-use)
 - [Wireless ADB (Wi-Fi / Tailscale, opt-in)](#wireless-adb-wi-fi--tailscale-opt-in)
@@ -117,6 +118,60 @@ spoofing the attached device; acting on lock screens, payment or messaging apps 
   allowlist.
 - Screenshots entering the model context. The plugin does not store them, but Hermes session history
   may keep tool results. Avoid screenshots of screens with private data.
+
+## Case study: the author's own Hermes
+
+Android Pilot was built for, and is used on, the Hermes profile that runs
+[SantriOnline](https://santrionline.com), a one-person Islamic education business in Batu, Indonesia
+(its web app is [app.santrionline.com](https://app.santrionline.com)). That Hermes works as a Telegram
+assistant, coder and content producer; the owner drives the phone from his private DM with the bot.
+The figures below come from the plugin's own `audit.jsonl` on that laptop (action types and result
+codes only; no screenshots, typed text or chat content are published here).
+
+**The setup**
+
+| | |
+|---|---|
+| Host | WSL2 on a Windows laptop, Windows `adb.exe` |
+| Device | one low-cost itel Android test phone, pinned over USB with `--wireless` |
+| Denied | `denied_brands: samsung`, so no Samsung phone can be pinned or armed on that laptop |
+| Channel | Telegram, owner's private DM only (`owner_telegram_id` set) |
+| Period | first real-device sessions, 1–6 December 2026 (0.1.x) |
+
+**What happened**
+
+1. **The first pin was refused.** The phone was not yet visible on the USB link, so `trust` saw a
+   network serial and refused it. Once the phone showed up over USB it was pinned.
+2. **The first wireless arm failed closed.** The phone was pinned with `--wireless` and connected over
+   Wi-Fi, but `allow_wireless` was still `false`. The first screenshot was refused
+   (`device_mismatch`) and the arm window ended at once, as designed.
+3. **A working USB session.** Across two 30-minute arm windows the agent took 21 screenshots and made
+   6 taps, 4 swipes and one short text entry (12 characters), at most one gesture per owner message,
+   all from the owner's DM.
+4. **Sensitive screens were refused.** Twice a screenshot was refused because Android Settings was in
+   front (`sensitive_screen`). The second time the agent pressed `home` (still allowed there), took a
+   screenshot of the home screen and then disarmed itself.
+5. **One step per message does not fit a whole-phone walkthrough.** When the owner asked the agent to
+   go through every feature on the phone, that would have taken hundreds of messages, so the job moved
+   to desktop Chrome with phone-size device emulation. 0.2.0 later added the owner opt-in
+   `unlimited_per_turn`, which the author's laptop now runs with; arming, the owner-DM rule and the
+   sensitive-screen checks still apply.
+
+**Totals so far (audit log, 1–6 December 2026)**
+
+- 5 arm windows: 3 ended at expiry or the action limit, 1 by the failed device check, 1 by the
+  agent's own `disarm`.
+- 34 completed actions (22 screenshots, 6 taps, 4 swipes, 1 key, 1 text) and 3 refused
+  (2 `sensitive_screen`, 1 `device_mismatch`).
+- Screen recording (`record_start`/`record_stop`, 0.2.x) has **not** been used on the real phone yet;
+  it is covered only by the fake-ADB tests and an ffmpeg join of generated segments.
+
+**Takeaways**
+
+- The refusals were the useful part: a wrong transport, a missing setting and the Settings app each
+  stopped the agent before it touched anything.
+- Driving a phone one tap per message is slow on purpose. For long walkthroughs, use a desktop browser
+  with device emulation and keep the phone for what only the phone can show.
 
 ## Requirements
 
