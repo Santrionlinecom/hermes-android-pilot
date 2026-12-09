@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 — 2026-12-10
+
+- Test harness only, no plugin behaviour change: `tests/conftest.py` adds the Hermes Agent
+  checkout (`$HERMES_AGENT_DIR`, the directory holding the importable `gateway` package, or
+  `~/.hermes/hermes-agent`) to `sys.path`. On newer Hermes installs `gateway.status` imports
+  top-level modules such as `hermes_dir_acl` that the venv does not expose, so 5 identity tests
+  failed with `ModuleNotFoundError` unless `PYTHONPATH` pointed at the checkout. 177 tests pass
+  without `PYTHONPATH`.
+
 ## 0.2.1 — 2026-12-06
 
 - Recordings up to 900 s: chained 180 s `screenrecord` segments (Android's per-run limit) joined
