@@ -26,6 +26,14 @@ no background work.
 - [Known limitations](#known-limitations)
 - [Development and tests](#development-and-tests)
 
+## First exercise / Uji pertama
+
+On your own paired phone, open the [public book catalogue](https://app.santrionline.com/kitab) manually. Hide notifications first. Ask the agent:
+
+> Sebutkan satu judul yang terlihat di layar. Jangan ketuk, gulir, atau buka tautan. Berhenti setelah menjawab.
+
+Compare its answer with the screen before allowing another action. Keep captures private. [Explore Indonesian AI tutorials](https://app.santrionline.com/tutor/santribot-asisten-ai).
+
 ## What it can do
 
 | `android_pilot` action | What it does |
