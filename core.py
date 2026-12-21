@@ -300,13 +300,24 @@ def check_adb_binary(path: str) -> tuple[bool, str]:
     in_system_bin = str(p.parent) in SYSTEM_BIN_DIRS
     if not (in_sdk or in_system_bin):
         return False, "not inside an Android SDK platform-tools directory or a system bin directory"
-    if not str(p).startswith("/mnt/"):
+    if os.name == "nt":
+        if not _windows_trusted_dir(p):
+            return False, "adb.exe outside the user profile or Program Files"
+    elif not str(p).startswith("/mnt/"):
         st = p.stat()
         if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             return False, "group/world writable"
         if in_system_bin and st.st_uid != 0:
             return False, "system bin adb not owned by root"
     return True, "ok"
+
+
+def _windows_trusted_dir(p: Path) -> bool:
+    """os.stat() reports a placeholder mode (0o666) on Windows, so the group/world-writable
+    test cannot run there; on nt accept only an adb.exe under the profile or Program Files."""
+    low = str(p).lower()
+    return any((r := os.environ.get(v, "")) and low.startswith(r.lower())
+               for v in ("LOCALAPPDATA", "USERPROFILE", "ProgramFiles", "ProgramFiles(x86)"))
 
 
 def discover_adb() -> tuple[Optional[str], list[dict]]:
